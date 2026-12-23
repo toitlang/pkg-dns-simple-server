@@ -14,6 +14,8 @@ main:
   test-default-lookup
   test-hosts-lookup
   test-case-lookup
+  test-other-record-types
+  test-other-class
 
 expect-lookup-failure reply/ByteArray name/string id/int -> none:
   // Server should echo back the query ID.
@@ -21,6 +23,10 @@ expect-lookup-failure reply/ByteArray name/string id/int -> none:
 
   // The reply bit should be set on the reply.
   expect-equals 0x80 reply[2] & 0x80
+
+  // One question and no answers. Clients ignore replies that don't contain
+  // their question.
+  expect-equals #[0, 1, 0, 0] reply[4..8]
 
   // Server should return a name error because foo.com lookup failed.
   expect-equals dns.ERROR-NAME reply[3] & 0xf
@@ -36,6 +42,9 @@ expect-lookup-success reply/ByteArray name/string id/int address/net.IpAddress -
 
   // The reply bit should be set on the reply.
   expect-equals 0x80 reply[2] & 0x80
+
+  // One question and one answer.
+  expect-equals #[0, 1, 0, 1] reply[4..8]
 
   // Server should return no error because foo.com lookup succeeded.
   expect-equals dns.ERROR-NONE reply[3] & 0xf
@@ -141,3 +150,32 @@ test-case-lookup:
 
   // We expect the case we used in the query to be reflected in the reply.
   expect-lookup-success reply HoSt ID ADDRESS
+
+test-other-record-types:
+  RECORD-MX ::= 15
+  server := SimpleDnsServer (net.IpAddress.parse "192.168.3.4")
+  server.remove-host "gone.com"
+
+  [dns.RECORD-AAAA, RECORD-MX].do: | type/int |
+    // The name exists, but not with this type.
+    query := dns.create-query_ "foo.com" 0x1234 type
+    reply := server.lookup query
+    expect-equals dns.ERROR-NONE reply[3] & 0xf
+    expect-equals #[0, 1, 0, 0] reply[4..8]
+    // The question is repeated, and nothing follows.
+    expect-equals query[12..] reply[12..]
+
+    // The name doesn't exist at all.
+    query = dns.create-query_ "gone.com" 0x1234 type
+    reply = server.lookup query
+    expect-lookup-failure reply "gone.com" 0x1234
+    expect-equals query[12..] reply[12..]
+
+test-other-class:
+  server := SimpleDnsServer (net.IpAddress.parse "192.168.3.4")
+  query := dns.create-query_ "foo.com" 0x1234 dns.RECORD-A
+  query[query.size - 1] = 3  // Chaosnet.
+  reply := server.lookup query
+  expect-equals dns.ERROR-NOT-IMPLEMENTED reply[3] & 0xf
+  expect-equals #[0, 1, 0, 0] reply[4..8]
+  expect-equals query[12..] reply[12..]

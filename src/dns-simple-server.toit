@@ -9,6 +9,7 @@ import net.modules.dns
 /**
 A very simple DNS server.
 The server can respond to A record queries for IPv4.
+Queries for other records of the same names get an empty response.
 There is a static map of domain names to IP addresses, and an
   optional default value that is returned for any other queries.
 It should be enough for a captive portal.
@@ -73,9 +74,8 @@ class SimpleDnsServer:
         q-name := dns.decode-name reader query
         q-type := reader-be.read-uint16
         q-class := reader-be.read-uint16
-        if q-class == dns.CLASS-INTERNET and q-type == dns.RECORD-A:
-          response.resource-record q-name
-        else:
+        response.question q-name --r-type=q-type --r-class=q-class
+        if q-class != dns.CLASS-INTERNET:
           return response.create-error_ dns.ERROR-NOT-IMPLEMENTED
 
       // Reread the query packet.
@@ -99,7 +99,10 @@ class SimpleDnsServer:
         if response-address == null:
           return response.create-error_ dns.ERROR-NAME
 
-        response.resource-record q-name --address=response-address
+        // The name exists. If the client asks for something else than the IPv4
+        // address, then the correct response is one without any answer.
+        if q-type == dns.RECORD-A:
+          response.resource-record q-name --address=response-address
 
       additional.repeat:
         a-name := dns.decode-name reader query
@@ -121,7 +124,8 @@ class SimpleDnsServer:
 class ResponseBuilder_:
   substring-cache_ ::= {:}
   packet/io.Buffer := io.Buffer
-  resource-records_ := 0
+  questions_ := 0
+  answers_ := 0
   static QUERY-COUNT-OFFSET_ ::= 4
   static ANSWER-COUNT-OFFSET_ ::= 6
 
@@ -164,28 +168,35 @@ class ResponseBuilder_:
           packet.write name
           name = ""
 
+  /** Repeats a question of the query. */
+  question name/string --r-type/int --r-class/int -> none:
+    write-record-start_ name --r-type=r-type --r-class=r-class
+    questions_++
+
+  /** Adds an answer. All questions must be written before the first answer. */
   resource-record -> none
       name /string
-      --address /net.IpAddress? = null
+      --address /net.IpAddress
       --r-type /int = dns.RECORD-A
       --r-class /int = dns.CLASS-INTERNET
       --ttl /int=30:
+    write-record-start_ name --r-type=r-type --r-class=r-class
     packet-be := packet.big-endian
+    packet-be.write-int32 ttl
+    packet-be.write-int16 4  // Size of IP address
+    packet.write address.to-byte-array
+    answers_++
+
+  write-record-start_ name/string --r-type/int --r-class/int -> none:
     write-domain_ name
+    packet-be := packet.big-endian
     packet-be.write-int16 r-type
     packet-be.write-int16 r-class
-    if address:
-      // In the query section we just repeat the query, but in the answer
-      // section we have the following extra fields.
-      packet-be.write-int32 ttl
-      packet-be.write-int16 4  // Size of IP address
-      packet.write address.to-byte-array
-      resource-records_++
 
   get -> ByteArray:
     packet-be := packet.big-endian
-    packet-be.put-int16 --at=QUERY-COUNT-OFFSET_ resource-records_
-    packet-be.put-int16 --at=ANSWER-COUNT-OFFSET_ resource-records_
+    packet-be.put-int16 --at=QUERY-COUNT-OFFSET_ questions_
+    packet-be.put-int16 --at=ANSWER-COUNT-OFFSET_ answers_
     return packet.bytes
 
   create-error_ error-code/int -> ByteArray:
